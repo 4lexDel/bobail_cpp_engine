@@ -30,8 +30,8 @@ inline Cell get_cell(Board b, int row, int col) {
 
 inline Board set_cell(Board b, int row, int col, Cell v) {
     int idx = row * N + col;
-    b &= ~(uint64_t(3) << (idx * 2));   // Set to Empty (00)
-    b |=  (uint64_t(static_cast<uint8_t>(v)) << (idx * 2));  // Set to v using OR
+    b &= ~(uint64_t(3) << (idx * 2));
+    b |=  (uint64_t(static_cast<uint8_t>(v)) << (idx * 2));
     return b;
 }
 

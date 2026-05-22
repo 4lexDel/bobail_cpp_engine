@@ -1,284 +1,317 @@
 #include "engine.hpp"
 #include <algorithm>
-#include <thread>
-#include <future>
-#include <iostream>
-#include <iomanip>
 #include <cassert>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <thread>
+#include <unordered_map>
 
-// ─── Statistiques ────────────────────────────────────────────────────────────
-void SearchStats::print(std::chrono::milliseconds elapsed) const {
-    uint64_t n = nodes.load();
-    double sec = elapsed.count() / 1000.0;
-    std::cout << "Nœuds : " << n
-              << "  TT hits : " << tt_hits.load()
-              << "  Coupures β : " << beta_cuts.load()
-              << "  Terminaux : " << terminal_nodes.load()
+// ─── Stats ────────────────────────────────────────────────────────────────────
+void MCTSStats::print(double sec, int threads) const {
+    uint64_t s = simulations.load();
+    std::cout << "Simulations : " << s
+              << "  Threads : " << threads
               << "  Temps : " << std::fixed << std::setprecision(3) << sec << "s"
-              << "  NPS : " << static_cast<uint64_t>(n / (sec + 1e-9)) << "\n";
+              << "  Sim/s : " << (uint64_t)(s / (sec + 1e-9)) << "\n";
+    if (s > 0)
+        std::cout << "  Prof. rollout moy : "
+                  << std::setprecision(1)
+                  << (double)rollout_depth_sum.load() / s
+                  << "  Rollouts terminaux : " << terminal_rollouts.load() << "\n";
 }
 
 // ─── Constructeur ────────────────────────────────────────────────────────────
-NegamaxEngine::NegamaxEngine(size_t tt_mb) : tt_(tt_mb) {}
+MCTSEngine::MCTSEngine(size_t n) : pool_per_thread_(n) {}
 
-// ─── Tri des mouvements ───────────────────────────────────────────────────────
-int NegamaxEngine::move_score(const Move& m, const Position& pos) const {
-    int score = 0;
+// ═══════════════════════════════════════════════════════════════════════════════
+//  Politique de rollout biaisée
+//
+//  Chaque coup reçoit un poids entier proportionnel à la proximité du Bobail
+//  vers la ligne cible du joueur courant APRÈS ce coup.
+//    P1 (veut br=0) : score = 4 - bob_row_après  (max quand br=0)
+//    P2 (veut br=4) : score = bob_row_après       (max quand br=4)
+//  Tirage pondéré (pas de flottant dans la boucle critique).
+// ═══════════════════════════════════════════════════════════════════════════════
+Move MCTSEngine::rollout_pick(const std::vector<Move>& moves,
+                               const Position& pos,
+                               std::mt19937& rng) const {
+    static constexpr int BIAS  = 6;   // poids minimum pour tous les coups
+    static constexpr int MAX_M = 512; // taille tableau pile (moves.size() <= ~320)
 
-    // Bonus : déplacer le Bobail vers la ligne cible
-    if (m.has_bobail_move()) {
-        int br = m.bob_to_row;
-        if (pos.current_player == 1) score += (4 - br) * 200;  // P1 veut br=0
-        else                          score += br * 200;          // P2 veut br=4
+    int weights[MAX_M];
+    int total = 0;
+    int best_score = -1;
+
+    // Passe 1 : calculer les scores et trouver le max
+    for (size_t i = 0; i < moves.size(); ++i) {
+        int bob_r = moves[i].has_bobail_move() ? moves[i].bob_to_row : pos.bobail_row;
+        int score = (pos.current_player == 1) ? (N - 1 - bob_r) : bob_r;
+        weights[i] = score;
+        if (score > best_score) best_score = score;
     }
 
-    // Bonus : pion qui avance vers le Bobail (peut aider à le bloquer)
-    int bob_r = m.has_bobail_move() ? m.bob_to_row : pos.bobail_row;
-    int bob_c = m.has_bobail_move() ? m.bob_to_col : pos.bobail_col;
-    int dist_before = std::abs(m.from_row - bob_r) + std::abs(m.from_col - bob_c);
-    int dist_after  = std::abs(m.to_row   - bob_r) + std::abs(m.to_col   - bob_c);
-    score += (dist_before - dist_after) * 10;
+    // Passe 2 : normaliser + ajouter BIAS (garantit poids > 0 pour tous)
+    for (size_t i = 0; i < moves.size(); ++i) {
+        weights[i] = BIAS + (weights[i] - best_score); // ∈ [BIAS-range .. BIAS]
+        total += weights[i];
+    }
 
-    return score;
+    // Tirage pondéré
+    std::uniform_int_distribution<int> d(0, total - 1);
+    int pick = d(rng);
+    for (size_t i = 0; i < moves.size(); ++i) {
+        pick -= weights[i];
+        if (pick < 0) return moves[i];
+    }
+    return moves.back();
 }
 
-void NegamaxEngine::order_moves(std::vector<Move>& moves, const Position& pos) const {
-    std::sort(moves.begin(), moves.end(),
-        [&](const Move& a, const Move& b) {
-            return move_score(a, pos) > move_score(b, pos);
-        });
-}
+// ═══════════════════════════════════════════════════════════════════════════════
+//  Boucle de simulation (un seul thread, un seul arbre)
+//
+//  Chaque itération :
+//    1. SÉLECTION  – descente UCT depuis la racine
+//    2. EXPANSION  – ajouter un enfant (progressive widening)
+//    3. ROLLOUT    – simulation aléatoire biaisée jusqu'au terminal
+//    4. BACKPROP   – remettre les stats à jour en remontant
+// ═══════════════════════════════════════════════════════════════════════════════
+void MCTSEngine::simulate(MCTSNode* root, const Position& root_pos,
+                           const std::atomic<bool>& stop, ThreadCtx& ctx) {
+    auto& rng  = ctx.rng;
+    auto& pool = ctx.pool;
 
-// ─── Cœur Negamax avec Alpha-Beta + TT ───────────────────────────────────────
-int NegamaxEngine::negamax(const Position& pos, int depth,
-                            int alpha, int beta,
-                            uint64_t hash, SearchStats& lstats) {
-    lstats.nodes.fetch_add(1, std::memory_order_relaxed);
+    while (!stop.load(std::memory_order_relaxed)) {
+        if (pool.remaining() == 0) break;  // pool épuisé
 
-    // ── Vérification terminale ───────────────────────────────────────────────
-    int winner = terminal(pos);
-    if (winner != 0) {
-        lstats.terminal_nodes.fetch_add(1, std::memory_order_relaxed);
-        // Le joueur qui vient de jouer a gagné → l'adversaire (courant) perd
-        return (winner == pos.current_player) ? SCORE_WIN : SCORE_LOSS;
-        // Note: après apply_move, current_player est déjà l'adversaire,
-        // donc si winner == current_player ici c'est en fait l'adversaire du
-        // dernier joueur. On doit inverser.
-    }
+        // ── 1. SÉLECTION ─────────────────────────────────────────────────────
+        // Descendre en choisissant à chaque nœud l'enfant avec le meilleur UCT.
+        // S'arrêter dès qu'on trouve :
+        //   - un nœud terminal
+        //   - un nœud avec des coups non-expandés (→ expansion)
+        //   - un nœud sans enfants (feuille non terminale, pas assez visité)
+        Position  pos  = root_pos;
+        MCTSNode* node = root;
 
-    if (depth == 0) {
-        return evaluate(pos);
-    }
+        while (node->untried.empty() && !node->children.empty()) {
+            if (terminal(pos) != 0) break;
 
-    // ── Consultation TT ──────────────────────────────────────────────────────
-    int tt_score;
-    if (tt_.probe(hash, depth, alpha, beta, tt_score)) {
-        lstats.tt_hits.fetch_add(1, std::memory_order_relaxed);
-        return tt_score;
-    }
+            // UCT : choisir l'enfant maximisant w/v + C*sqrt(log(N)/v)
+            int       parent_v = node->visits;
+            MCTSNode* best     = nullptr;
+            double    best_val = -1e18;
 
-    // ── Génération + tri des mouvements ──────────────────────────────────────
-    auto moves = generate_moves(pos);
-    if (moves.empty()) {
-        // Bloqué → l'adversaire gagne
-        lstats.terminal_nodes.fetch_add(1, std::memory_order_relaxed);
-        return SCORE_LOSS;
-    }
-    order_moves(moves, pos);
-
-    // ── Recherche récursive ───────────────────────────────────────────────────
-    int best = SCORE_LOSS - 1;
-    TTFlag flag = TTFlag::UpperBound;
-
-    for (const Move& m : moves) {
-        Position next = apply_move(pos, m);
-        uint64_t next_hash = zobrist_hash(next.board, next.current_player);
-
-        int score = -negamax(next, depth - 1, -beta, -alpha, next_hash, lstats);
-
-        if (score > best) {
-            best = score;
-            if (score > alpha) {
-                alpha = score;
-                flag = TTFlag::Exact;
+            for (MCTSNode* ch : node->children) {
+                double val = ch->uct_value(parent_v);
+                if (val > best_val) { best_val = val; best = ch; }
             }
+
+            if (!best) break;
+            pos  = apply_move(pos, best->move);
+            node = best;
         }
-        if (alpha >= beta) {
-            lstats.beta_cuts.fetch_add(1, std::memory_order_relaxed);
-            flag = TTFlag::LowerBound;
-            break;
+
+        // ── 2. EXPANSION ─────────────────────────────────────────────────────
+        // Si le nœud est terminal → pas d'expansion, rollout direct.
+        // Sinon, on expand UN enfant aléatoire parmi les non-essayés,
+        // mais seulement si le nœud a été visité suffisamment de fois.
+        if (terminal(pos) == 0 && !node->untried.empty()
+            && node->visits >= EXPAND_THRESH) {
+
+            // Choisir un coup aléatoire parmi les non-expandés
+            std::uniform_int_distribution<int> d(0, (int)node->untried.size() - 1);
+            int idx = d(rng);
+            Move m  = node->untried[idx];
+            // Supprimer le coup choisi (swap + pop pour O(1))
+            node->untried[idx] = node->untried.back();
+            node->untried.pop_back();
+
+            Position child_pos  = apply_move(pos, m);
+            MCTSNode* child     = pool.alloc();
+            if (!child) goto backprop;
+
+            child->init(node, m, pos.current_player,
+                        generate_moves(child_pos));
+            node->children.push_back(child);
+
+            pos  = child_pos;
+            node = child;
         }
-    }
 
-    tt_.store(hash, depth, best, flag);
-    return best;
-}
+        backprop: {
+        // ── 3. ROLLOUT ────────────────────────────────────────────────────────
+        // Simulation biaisée depuis `pos` jusqu'au terminal (ou MAX_ROLLOUT).
+        Position sim   = pos;
+        int      depth = 0;
+        int      winner = 0;
 
-// ─── Recherche simple ────────────────────────────────────────────────────────
-std::pair<Move, int> NegamaxEngine::search(const Position& pos, int depth) {
-    stats.reset();
-    auto t0 = std::chrono::steady_clock::now();
-
-    auto moves = generate_moves(pos);
-    order_moves(moves, pos);
-    assert(!moves.empty());
-
-    Move best_move = moves[0];
-    int  best_score = SCORE_LOSS - 1;
-
-    uint64_t root_hash = zobrist_hash(pos.board, pos.current_player);
-
-    for (const Move& m : moves) {
-        Position next = apply_move(pos, m);
-        uint64_t h = zobrist_hash(next.board, next.current_player);
-        int score = -negamax(next, depth - 1, SCORE_LOSS, SCORE_WIN, h, stats);
-        if (score > best_score) {
-            best_score = score;
-            best_move  = m;
-        }
-    }
-
-    auto t1 = std::chrono::steady_clock::now();
-    stats.print(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0));
-    return {best_move, best_score};
-}
-
-// ─── Recherche itérative (Iterative Deepening) ────────────────────────────────
-std::pair<Move, int> NegamaxEngine::search_iterative(const Position& pos,
-                                                       int max_depth,
-                                                       int timeout_ms) {
-    stats.reset();
-    auto t0 = std::chrono::steady_clock::now();
-    auto deadline = t0 + std::chrono::milliseconds(timeout_ms);
-
-    auto moves = generate_moves(pos);
-    assert(!moves.empty());
-
-    Move best_move  = moves[0];
-    int  best_score = SCORE_LOSS - 1;
-
-    for (int d = 1; d <= max_depth; ++d) {
-        if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) break;
-
-        order_moves(moves, pos);
-        Move  iter_best  = moves[0];
-        int   iter_score = SCORE_LOSS - 1;
-
-        for (const Move& m : moves) {
-            if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) break;
-            Position next = apply_move(pos, m);
-            uint64_t h = zobrist_hash(next.board, next.current_player);
-            int score = -negamax(next, d - 1, SCORE_LOSS, SCORE_WIN, h, stats);
-            if (score > iter_score) {
-                iter_score = score;
-                iter_best  = m;
+        while (depth < MAX_ROLLOUT) {
+            winner = terminal(sim);
+            if (winner != 0) {
+                stats.terminal_rollouts.fetch_add(1, std::memory_order_relaxed);
+                break;
             }
+            auto moves = generate_moves(sim);
+            if (moves.empty()) {
+                // Bloqué sans coup = adversaire du courant gagne
+                winner = (sim.current_player == 1) ? 2 : 1;
+                stats.terminal_rollouts.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            sim = apply_move(sim, rollout_pick(moves, sim, rng));
+            ++depth;
+        }
+        stats.rollout_depth_sum.fetch_add(depth, std::memory_order_relaxed);
+
+        // ── 4. BACKPROPAGATION ────────────────────────────────────────────────
+        // Remonter depuis `node` jusqu'à la racine.
+        // À chaque nœud : visits++, et wins++ si le joueur qui a joué pour créer
+        // ce nœud (player_who_moved) est le gagnant.
+        MCTSNode* cur = node;
+        while (cur != nullptr) {
+            cur->visits++;
+            if (winner != 0 && cur->player_who_moved == winner)
+                cur->wins++;
+            cur = cur->parent;
         }
 
-        best_move  = iter_best;
-        best_score = iter_score;
-
-        auto t1 = std::chrono::steady_clock::now();
-        auto ms  = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0);
-        std::cout << "Profondeur " << d << " : score=" << best_score
-                  << "  temps=" << ms.count() << "ms\n";
-
-        if (std::abs(best_score) >= SCORE_WIN / 2) break;  // mat trouvé
+        stats.simulations.fetch_add(1, std::memory_order_relaxed);
+        } // backprop
     }
-
-    auto t1 = std::chrono::steady_clock::now();
-    stats.print(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0));
-    return {best_move, best_score};
 }
 
-// ─── Recherche parallèle (YBWC simplifié) ────────────────────────────────────
-// Le premier mouvement est cherché en série (PV), les suivants en parallèle.
-std::pair<Move, int> NegamaxEngine::search_parallel(const Position& pos,
-                                                      int depth,
-                                                      int num_threads) {
-    if (num_threads <= 0)
-        num_threads = static_cast<int>(std::thread::hardware_concurrency());
-    if (num_threads < 2) return search(pos, depth);
+// ═══════════════════════════════════════════════════════════════════════════════
+//  Recherche principale : Root Parallelism
+//
+//  Chaque thread tourne avec son propre arbre indépendant (ThreadCtx).
+//  À la fin, on agrège les visites des enfants racines pour voter le meilleur coup.
+// ═══════════════════════════════════════════════════════════════════════════════
+std::pair<Move, int64_t> MCTSEngine::search(const Position& pos,
+                                              int ms, int threads) {
+    if (threads <= 0)
+        threads = std::max(1, (int)std::thread::hardware_concurrency());
 
     stats.reset();
     auto t0 = std::chrono::steady_clock::now();
 
-    auto moves = generate_moves(pos);
-    order_moves(moves, pos);
-    assert(!moves.empty());
-
-    // ── Nœud racine : chercher le 1er mouvement en série (PV) ────────────────
-    Move best_move  = moves[0];
-    int  best_score = SCORE_LOSS - 1;
-
-    {
-        Position next = apply_move(pos, moves[0]);
-        uint64_t h = zobrist_hash(next.board, next.current_player);
-        best_score = -negamax(next, depth - 1, SCORE_LOSS, SCORE_WIN, h, stats);
+    auto root_moves = generate_moves(pos);
+    if (root_moves.empty()) {
+        std::cerr << "[MCTS] Aucun coup possible !\n";
+        return {};
     }
 
-    // ── Rechercher les mouvements restants en parallèle ───────────────────────
-    std::mutex mtx;
-    std::atomic<int> idx{1};
-    int total = static_cast<int>(moves.size());
+    // ── Créer un contexte par thread ─────────────────────────────────────────
+    std::vector<std::unique_ptr<ThreadCtx>> ctxs;
+    ctxs.reserve(threads);
 
-    auto worker = [&]() {
-        SearchStats local;
-        while (true) {
-            int i = idx.fetch_add(1, std::memory_order_relaxed);
-            if (i >= total) break;
-            const Move& m = moves[i];
-            Position next = apply_move(pos, m);
-            uint64_t h = zobrist_hash(next.board, next.current_player);
+    std::random_device rd;
+    for (int t = 0; t < threads; ++t) {
+        uint64_t seed = (uint64_t)rd()
+                      ^ ((uint64_t)rd() << 32)
+                      ^ ((uint64_t)t * 6364136223846793005ULL);
+        ctxs.push_back(std::make_unique<ThreadCtx>(pool_per_thread_, seed));
 
-            // Fenêtre nulle d'abord
-            int score = -negamax(next, depth - 1, -best_score - 1, -best_score, h, local);
+        // Nœud racine dans ce pool
+        MCTSNode* root = ctxs[t]->pool.alloc();
+        // Chaque arbre mélange les coups différemment pour diversifier
+        auto shuffled = root_moves;
+        std::shuffle(shuffled.begin(), shuffled.end(), ctxs[t]->rng);
+        root->init(nullptr, Move{}, 0 /* racine sans joueur */, std::move(shuffled));
+    }
 
-            // Si amélioration possible, re-cherche avec fenêtre complète
-            if (score > best_score) {
-                score = -negamax(next, depth - 1, SCORE_LOSS, -best_score, h, local);
-            }
+    // ── Lancer threads + timer ────────────────────────────────────────────────
+    std::atomic<bool> stop{false};
+    std::thread timer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        stop.store(true, std::memory_order_relaxed);
+    });
 
-            std::lock_guard<std::mutex> lock(mtx);
-            if (score > best_score) {
-                best_score = score;
-                best_move  = m;
-            }
-        }
-        // Fusionner les stats locales
-        stats.nodes       .fetch_add(local.nodes.load(),        std::memory_order_relaxed);
-        stats.tt_hits     .fetch_add(local.tt_hits.load(),      std::memory_order_relaxed);
-        stats.beta_cuts   .fetch_add(local.beta_cuts.load(),    std::memory_order_relaxed);
-        stats.terminal_nodes.fetch_add(local.terminal_nodes.load(), std::memory_order_relaxed);
+    auto get_root = [&](int t) -> MCTSNode* {
+        return &ctxs[t]->pool.data[0];
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(num_threads - 1);
-    for (int t = 0; t < num_threads - 1; ++t)
-        threads.emplace_back(worker);
-    worker();  // le thread principal participe aussi
-    for (auto& t : threads) t.join();
+    std::vector<std::thread> workers;
+    workers.reserve(threads);
+    for (int t = 0; t < threads; ++t)
+        workers.emplace_back([&, t] {
+            simulate(get_root(t), pos, stop, *ctxs[t]);
+        });
+    for (auto& w : workers) w.join();
+    timer.join();
 
-    auto t1 = std::chrono::steady_clock::now();
-    std::cout << "Recherche parallèle (" << num_threads << " threads) prof=" << depth << "\n";
-    stats.print(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0));
-    return {best_move, best_score};
+    // ── Agrégation des visites (vote par move_id) ─────────────────────────────
+    // Chaque arbre peut avoir exploré des enfants différents. On somme les
+    // visites pour chaque move_id à travers tous les arbres.
+    std::unordered_map<int, int64_t> agg_vis, agg_win;
+    std::unordered_map<int, Move>    id2move;
+
+    for (int t = 0; t < threads; ++t) {
+        MCTSNode* root = get_root(t);
+        for (MCTSNode* ch : root->children) {
+            int mid        = move_id(ch->move);
+            agg_vis[mid]  += ch->visits;
+            agg_win[mid]  += ch->wins;
+            id2move[mid]   = ch->move;
+        }
+    }
+
+    // Coup le plus visité (critère robuste, indépendant du score)
+    Move    best_move   = root_moves[0];
+    int64_t best_visits = -1;
+    for (auto& [mid, vis] : agg_vis) {
+        if (vis > best_visits) {
+            best_visits = vis;
+            best_move   = id2move[mid];
+        }
+    }
+
+    // ── Affichage top 5 ───────────────────────────────────────────────────────
+    double sec = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0).count() / 1000.0;
+
+    auto rc = [](int r, int c) {
+        return std::string(1, 'A' + c) + std::to_string(r + 1);
+    };
+    auto mstr = [&](const Move& m) -> std::string {
+        std::string s;
+        if (m.has_bobail_move())
+            s += "B→" + rc(m.bob_to_row, m.bob_to_col) + " ";
+        s += rc(m.from_row, m.from_col) + "→" + rc(m.to_row, m.to_col);
+        return s;
+    };
+
+    struct MI { int mid; int64_t vis, win; };
+    std::vector<MI> top;
+    top.reserve(agg_vis.size());
+    for (auto& [mid, vis] : agg_vis)
+        top.push_back({mid, vis, agg_win[mid]});
+    std::sort(top.begin(), top.end(),
+              [](const MI& a, const MI& b){ return a.vis > b.vis; });
+
+    std::cout << "\n── Top coups (agrégé " << threads << " arbres) ──\n";
+    int shown = std::min(5, (int)top.size());
+    for (int i = 0; i < shown; ++i) {
+        double wr = top[i].vis > 0 ? 100.0 * top[i].win / top[i].vis : 0.0;
+        std::cout << "  [" << i+1 << "] "
+                  << std::left  << std::setw(22) << mstr(id2move[top[i].mid])
+                  << " vis="    << std::setw(8)  << top[i].vis
+                  << " wr="     << std::fixed << std::setprecision(1) << wr << "%\n";
+    }
+    std::cout << "\n";
+    stats.print(sec, threads);
+
+    return {best_move, best_visits};
 }
 
-// ─── Perft (comptage exhaustif) ──────────────────────────────────────────────
-uint64_t NegamaxEngine::perft(const Position& pos, int depth) {
-    if (depth == 0) return 1;
-    if (terminal(pos) != 0) return 1;
-
+// ─── Perft ────────────────────────────────────────────────────────────────────
+uint64_t MCTSEngine::perft(const Position& pos, int depth) {
+    if (depth == 0)             return 1;
+    if (terminal(pos) != 0)     return 1;
     auto moves = generate_moves(pos);
-    if (moves.empty()) return 1;
-
-    if (depth == 1) return moves.size();
-
+    if (moves.empty())          return 1;
+    if (depth == 1)             return moves.size();
     uint64_t total = 0;
-    for (const Move& m : moves) {
-        Position next = apply_move(pos, m);
-        total += perft(next, depth - 1);
-    }
+    for (const Move& m : moves)
+        total += perft(apply_move(pos, m), depth - 1);
     return total;
 }

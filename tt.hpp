@@ -1,7 +1,7 @@
 #pragma once
-#include <memory>
 #include <cstdint>
 #include <atomic>
+#include <memory>
 #include <vector>
 
 // ─── Clé de hachage Zobrist ──────────────────────────────────────────────────
